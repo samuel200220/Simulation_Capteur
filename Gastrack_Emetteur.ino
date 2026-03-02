@@ -2,25 +2,29 @@
 #include <LoRa.h>
 #include <SoftwareSerial.h>
 
-// === Configuration LoRa ===
-#define SS_PIN    10
-#define RST_PIN   9
-#define DIO0_PIN  2
-#define BAND      433E6
+// === Pins LoRa ===
+#define SS_PIN 10
+#define RST_PIN 9
+#define DIO0_PIN 2
+#define BAND 433E6
 
 // === Capteur DYP-L06 (UART) ===
 SoftwareSerial dypSerial(3, 4);  // RX, TX
 
 // === Paramètres du réservoir ===
-const int TANK_HEIGHT = 100;      // Hauteur totale (cm)
-const float EMPTY_DISTANCE = TANK_HEIGHT;
-const float FULL_DISTANCE = 3.0;  // Distance capteur quand plein
+const int TANK_HEIGHT = 100;      // Hauteur totale en cm
+// À ajuster après mesure réelle
+//const float EMPTY_DISTANCE = 39.0;   // Hauteur totale (réservoir vide)
+const float FULL_DISTANCE  = 2.0;    // Distance quand le réservoir est plein (à déterminer expérimentalement)
+const float EMPTY_DISTANCE = 18.5;
 
 // === Variables globales ===
 float distance_cm = 0;
 int level_percent = 0;
+unsigned long lastMeasureTime = 0;
+const unsigned long MEASURE_INTERVAL = 2000; // 2 secondes entre chaque cycle
 
-// Structure de données pour LoRa
+// Structure pour LoRa
 struct SensorData {
   float distance;
   int level;
@@ -28,68 +32,124 @@ struct SensorData {
 };
 
 void setup() {
-  Serial.begin(9600);
-  dypSerial.begin(9600);
+  Serial.begin(115200);
+  while (!Serial);
 
-  // Initialisation LoRa
+  // Init capteur
+  dypSerial.begin(115200);
+
+  // Init LoRa
   LoRa.setPins(SS_PIN, RST_PIN, DIO0_PIN);
   if (!LoRa.begin(BAND)) {
     Serial.println("Erreur LoRa !");
     while (1);
   }
-  Serial.println("Émetteur LoRa prêt (433 MHz)");
+
+  Serial.println("Émetteur LoRa + DYP-L06 prêt !");
 }
 
 void loop() {
-  readDYP06();                     // Lire le capteur
-  level_percent = calculateLevel(distance_cm);  // Calculer %
-  sendLoRaData();                  // Envoyer par LoRa
-  delay(2000);                      // Pause 2s
-  dypSerial.write(0x55);
-Serial.println("Trigger sent");
-delay(500);
+    if (millis() - lastMeasureTime >= MEASURE_INTERVAL) {
+        lastMeasureTime = millis();
 
-}
-
-void readDYP06() {
-
-  // Demander une mesure
-  dypSerial.write(0x55);
-
-  delay(100); // temps de réponse capteur
-
-  if (dypSerial.available() >= 4) {
-
-    if (dypSerial.read() == 0xFF) {
-
-      byte highByte = dypSerial.read();
-      byte lowByte  = dypSerial.read();
-      byte checksum = dypSerial.read();
-
-      if (((0xFF + highByte + lowByte) & 0xFF) == checksum) {
-
-        int distance_mm = (highByte << 8) | lowByte;
-        distance_cm = distance_mm / 10.0;
-
-        Serial.print("Distance: ");
-        Serial.println(distance_cm);
-      }
+        if (readDYP06()) {
+            level_percent = calculateLevel(distance_cm);
+            sendLoRaData();
+        } else {
+            Serial.println("Erreur lecture capteur");
+        }
     }
-  }
 }
 
+/**
+ * Lit trame DYP-L06
+ */
+bool readDYP06() {
+    // Vider le buffer série avant de déclencher une mesure
+    while (dypSerial.available()) dypSerial.read();
 
+    // Déclenchement : n'importe quelle donnée série fonctionne
+    dypSerial.write(0x55);
+    Serial.println("Trigger envoyé");
 
+    // Attendre la fin de mesure (minimum 750 ms d'après la doc)
+    delay(750);  // 750 ms est suffisant (T2 = 730 ms)
 
+    // Lire les 10 octets de la trame
+    unsigned long timeout = millis() + 500;
+    while (dypSerial.available() < 10) {
+        if (millis() > timeout) {
+            Serial.println("Erreur : timeout lecture");
+            return false;
+        }
+        delay(5);
+    }
+
+    byte buffer[10];
+    for (int i = 0; i < 10; i++) {
+        buffer[i] = dypSerial.read();
+    }
+
+    // Vérification de l'octet de start (doit être 0xFF)
+    if (buffer[0] != 0xFF) {
+        Serial.print("Start byte incorrect : 0x");
+        Serial.println(buffer[0], HEX);
+        return false;
+    }
+
+    // Calcul du checksum : somme des 9 premiers octets, masquée sur 8 bits
+    uint16_t sum = 0;
+    for (int i = 0; i < 9; i++) {
+        sum += buffer[i];
+    }
+    uint8_t calculatedChecksum = sum & 0xFF;
+
+    if (calculatedChecksum != buffer[9]) {
+        Serial.print("Checksum erroné : calculé=");
+        Serial.print(calculatedChecksum, HEX);
+        Serial.print(" reçu=");
+        Serial.println(buffer[9], HEX);
+        return false;
+    }
+
+    // Extraction de la distance (mm) puis conversion en cm
+    int distance_mm = (buffer[1] << 8) | buffer[2];
+    distance_cm = distance_mm / 10.0;
+
+    // Affichage des autres données (optionnel, mais utile pour debug)
+    int16_t temp_raw = (buffer[3] << 8) | buffer[4];
+    float temp_c = temp_raw / 10.0;
+    int rssi = (buffer[5] << 8) | buffer[6];
+    int angle_raw = (buffer[7] << 8) | buffer[8];
+    float angle = angle_raw / 10.0;
+
+    Serial.print("Distance: ");
+    Serial.print(distance_cm, 1);
+    Serial.print(" cm, Temp: ");
+    Serial.print(temp_c, 1);
+    Serial.print("°C, RSSI: ");
+    Serial.print(rssi);
+    Serial.print(" mV, Angle: ");
+    Serial.print(angle, 1);
+    Serial.println("°");
+
+    return true;
+}
+
+/**
+ * Calcul niveau réservoir
+ */
 int calculateLevel(float distance) {
-  if (distance > EMPTY_DISTANCE) distance = EMPTY_DISTANCE;
-  if (distance < FULL_DISTANCE)  distance = FULL_DISTANCE;
-
-  // Conversion en % : plus distance petite = plus plein
-  int level = map(distance * 10, EMPTY_DISTANCE * 10, FULL_DISTANCE * 10, 0, 100);
-  return constrain(level, 0, 100);
+    // Contrainte entre les distances extrêmes
+    distance = constrain(distance, FULL_DISTANCE, EMPTY_DISTANCE);
+    // Niveau = (hauteur totale - distance) / (hauteur totale - distance mini) * 100
+    float level = ((EMPTY_DISTANCE - distance) / (EMPTY_DISTANCE - FULL_DISTANCE)) * 100.0;
+    return round(level);
 }
 
+/**
+ * Envoie données via LoRa
+ */
 void sendLoRaData() {
   SensorData data;
   data.distance = distance_cm;
@@ -101,8 +161,8 @@ void sendLoRaData() {
   LoRa.endPacket();
 
   Serial.print("Envoyé : ");
-  Serial.print(distance_cm);
+  Serial.print(data.distance, 1);
   Serial.print(" cm, ");
-  Serial.print(level_percent);
+  Serial.print(data.level);
   Serial.println(" %");
 }

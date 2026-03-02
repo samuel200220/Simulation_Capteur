@@ -26,7 +26,7 @@ const int MEDIUM_LEVEL = 50;
 
 // === Structure de données (identique émetteur) ===
 struct SensorData {
-  float distance;
+  float distance;      // toujours reçue mais non affichée
   int level;
   unsigned long timestamp;
 } currentData;
@@ -130,19 +130,21 @@ void updateDisplay() {
   if (!screenOn) return;
 
   lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Dist: ");
-  lcd.print(currentData.distance, 1);
-  lcd.print("cm");
 
-  lcd.setCursor(0, 1);
-  lcd.print("Niv: ");
+  // Affiche uniquement le niveau de gaz sur la première ligne
+  lcd.setCursor(0, 0);
+  lcd.print("Gaz: ");
   lcd.print(currentData.level);
   lcd.print("%");
 
+  // Deuxième ligne : indicateur d'alarme silencée si nécessaire
   if (currentData.level < LOW_LEVEL) {
-    lcd.setCursor(13, 1);
-    lcd.print(alarmSilenced ? "SIL" : "ALR");
+    lcd.setCursor(0, 1);
+    lcd.print(alarmSilenced ? "Alarme silenciee" : "ALARME !");
+  } else {
+    // Optionnel : laisser la ligne vide ou afficher un message normal
+    lcd.setCursor(0, 1);
+    lcd.print("                "); // efface la ligne
   }
 }
 
@@ -200,4 +202,4 @@ void checkTimeout() {
     buzzerActive = false;
     noTone(BUZZER_PIN);
   }
-}j
+}
